@@ -1,5 +1,5 @@
 #!/bin/bash
-# Runs inside the rented Mac or the macOS CI job. Compatible with macOS Bash 3.
+# Runs in the macOS CI job. Compatible with macOS Bash 3.
 set -euo pipefail
 platform=${1:-both}
 mode=${2:-full}
@@ -17,7 +17,16 @@ output=$(cd "$output" && pwd)
 xcodebuild -version | tee "$output/toolchain.txt"
 
 if [[ -z "$scheme" ]]; then
-  # The hosted development image includes XcodeGen. CI supplies a pinned copy.
+  # Convert a small set of UI actions to a data fixture. No user-provided shell commands.
+  python3 - "${APPLE_STEPS:-add}" "$output/steps.json" <<'PYTHON'
+import json, pathlib, sys
+steps = [part.strip() for part in sys.argv[1].split(',')]
+if len(steps) > 8 or any(step not in ('add', 'reset') for step in steps):
+    sys.exit('Use 1 to 8 comma-separated steps, each add or reset.')
+data = json.dumps(steps)
+pathlib.Path('UITests/Scenario.swift').write_text('let actionsToTest = ' + data + '\n')
+pathlib.Path(sys.argv[2]).write_text(data)
+PYTHON
   xcodegen generate --spec project.yml | tee "$output/generate.log"
   container=Counter.xcodeproj
 fi
@@ -94,8 +103,8 @@ root, full = pathlib.Path(sys.argv[1]), sys.argv[2] == 'full'
 summary = json.loads((root / 'summary.json').read_text())
 if summary.get('passedTests',0) < (2 if full else 1):
     sys.exit('Sample did not record all expected passing tests.')
-if full and len([p for p in (root / 'attachments').rglob('*') if p.suffix.lower() in ('.png','.jpg','.jpeg','.heic') and p.stat().st_size]) < 2:
-    sys.exit('The two sample screenshots were not exported. See Tests.xcresult.')
+if full and len([p for p in (root / 'attachments').rglob('*') if p.suffix.lower() in ('.png','.jpg','.jpeg','.heic') and p.stat().st_size]) < 1 + len(json.loads((root.parent / 'steps.json').read_text())):
+    sys.exit('The expected sample screenshots were not exported. See Tests.xcresult.')
 PY
   fi
   exit "$rc"

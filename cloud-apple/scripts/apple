@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""Dispatch a public Apple demo, or collect a specific run from another machine."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+import tempfile
+
+DEFAULT_REPO = "Frexxty/cloud-apple-demo"
+
+
+def gh(*args, payload=None):
+    command = ["gh", *map(str, args)]
+    proc = subprocess.run(command, input=json.dumps(payload) if payload else None,
+                          text=True, capture_output=True, env={**os.environ, "GH_PROMPT_DISABLED": "1"})
+    if proc.returncode:
+        raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or "GitHub CLI failed")
+    return proc.stdout
+
+
+def api(repo, route="", body=None):
+    args = ["api", "--hostname", "github.com", f"repos/{repo}{route}"]
+    if body is not None:
+        args += ["--method", "POST", "--input", "-"]
+    return json.loads(gh(*args, payload=body))
+
+
+def dispatch(repo, platform, mode, steps):
+    info = api(repo)
+    if info.get("visibility") != "public" or info.get("private") is not False:
+        raise RuntimeError("Only public demo repositories are supported. No run started.")
+    branch = info["default_branch"]
+    result = api(repo, "/actions/workflows/apple.yml/dispatches", {
+        "ref": branch, "inputs": {"platform": platform, "mode": mode, "steps": steps},
+        "return_run_details": True,
+    })
+    run_id = result.get("workflow_run_id") or result.get("id")
+    if not str(run_id).isdigit():
+        raise RuntimeError("Dispatch returned no run ID. Inspect Actions before retrying.")
+    return int(run_id)
+
+
+def follow(repo, run_id, wait):
+    end = time.monotonic() + 2100
+    last = None
+    print(f"https://github.com/{repo}/actions/runs/{run_id}", flush=True)
+    while True:
+        run = api(repo, f"/actions/runs/{run_id}")
+        if run["path"].split("@")[0] != ".github/workflows/apple.yml":
+            raise RuntimeError("This is not an Apple demo workflow run.")
+        state = run.get("conclusion") or run["status"]
+        if state != last:
+            print(f"{run['head_sha'][:12]}  attempt {run['run_attempt']}  {state}", flush=True)
+            last = state
+        if not wait or run["status"] == "completed":
+            return run
+        if time.monotonic() > end:
+            raise RuntimeError(f"Still waiting. Resume with apple fetch {run_id} --repo {repo}")
+        time.sleep(12)
+
+
+def collect(repo, run, root):
+    run_id, attempt = run["id"], run["run_attempt"]
+    target = root / repo.replace("/", "-") / f"{run_id}-{attempt}"
+    name = f"apple-tests-{run_id}-{attempt}"
+    if not (target / ".downloaded").is_file():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=target.parent) as temp:
+            gh("run", "download", run_id, "-R", f"github.com/{repo}",
+               "--name", name, "--dir", temp)
+            Path(temp, ".downloaded").touch()
+            Path(temp).rename(target)
+    print(f"Results at {target.resolve()}")
+    report = target / "index.html"
+    if report.is_file():
+        print(f"Screen report at {report.resolve()}")
+    for os_name in ("ios", "macos"):
+        directory = target / os_name
+        if not directory.is_dir():
+            continue
+        summary = directory / "summary.json"
+        if summary.is_file():
+            data = json.loads(summary.read_text())
+            print(f"{os_name}: {data.get('passedTests', '?')} passed, "
+                  f"{data.get('failedTests', '?')} failed")
+        for image in sorted((directory / "attachments").glob("*")):
+            if image.suffix.lower() in (".png", ".jpeg", ".jpg", ".heic"):
+                print(image.resolve())
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=["test", "status", "fetch"])
+    parser.add_argument("target", nargs="?", help="both, ios or macos for test, otherwise a run ID")
+    parser.add_argument("--repo", default=DEFAULT_REPO, help="owner/name of this demo or a trusted public fork")
+    parser.add_argument("--unit", action="store_true", help="logic tests only")
+    parser.add_argument("--steps", help="comma-separated UI actions, e.g. add,add,reset")
+    parser.add_argument("--detach", action="store_true", help="return after dispatch")
+    parser.add_argument("--output", type=Path, default=Path("cloud-results"))
+    args = parser.parse_args()
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]*/[a-zA-Z0-9_][a-zA-Z0-9_.-]*", args.repo):
+        parser.error("Expected --repo owner/name")
+    if args.command == "test":
+        platform = args.target or "both"
+        if platform not in ("ios", "macos", "both"):
+            parser.error("Choose ios, macos or both")
+        if args.steps is not None and (args.unit or not re.fullmatch(r"(?:add|reset)(?:,(?:add|reset)){0,7}", args.steps)):
+            parser.error("Choose 1 to 8 UI steps, each add or reset, without --unit")
+        run_id = dispatch(args.repo, platform, "unit" if args.unit else "full", args.steps or "add")
+        if args.detach:
+            print(f"https://github.com/{args.repo}/actions/runs/{run_id}")
+            return 0
+    else:
+        if not args.target or not args.target.isdecimal() or args.unit or args.detach or args.steps is not None:
+            parser.error("Supply the numeric run ID without test flags")
+        run_id = int(args.target)
+    run = follow(args.repo, run_id, args.command != "status")
+    if args.command != "status":
+        collect(args.repo, run, args.output)
+    return int(run["status"] == "completed" and run["conclusion"] != "success")
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, RuntimeError, ValueError, KeyError) as error:
+        print(f"apple: {error}", file=sys.stderr)
+        sys.exit(1)

@@ -6,17 +6,23 @@ final class CounterUITests: XCTestCase {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launch()
+        var expected = 0
         XCTAssertTrue(app.staticTexts["count_0"].waitForExistence(timeout: 10))
-        capture(app, "Before")
-        let button = app.buttons["increment"]
-        XCTAssertTrue(button.waitForExistence(timeout: 5))
-        #if os(macOS)
-        button.click()
-        #else
-        button.tap()
-        #endif
-        XCTAssertTrue(app.staticTexts["count_1"].waitForExistence(timeout: 5))
-        capture(app, "After")
+        capture(app, "Step 0 - Launch")
+        for (index, action) in actionsToTest.enumerated() {
+            let increment = action == "add"
+            let button = app.buttons[increment ? "increment" : "reset"]
+            XCTAssertTrue(button.waitForExistence(timeout: 5))
+            #if os(macOS)
+            button.click()
+            #else
+            button.tap()
+            #endif
+            expected = increment ? expected + 1 : 0
+            XCTAssertTrue(app.staticTexts["count_\(expected)"].waitForExistence(timeout: 5))
+            let title = increment ? "Add one" : "Reset"
+            capture(app, "Step \(index + 1) - \(title)")
+        }
     }
 
     @MainActor
