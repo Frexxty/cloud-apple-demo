@@ -52,7 +52,7 @@ Use [Run workflow](https://github.com/Frexxty/cloud-apple-demo/actions/workflows
 ./cloud-apple/scripts/apple fetch RUN_ID
 ```
 
-If the Apple silicon queue is full, pass `--intel` to a new test to use the standard Intel runner. No automatic retries are made.
+Use the default Apple silicon runner for UI checks. In the [verified run](https://github.com/Frexxty/cloud-apple-demo/actions/runs/50136696947) both platforms passed their logic and UI tests. If the queue is full, `--unit --intel` runs logic tests in the standard Intel pool. Our [Intel UI run](https://github.com/Frexxty/cloud-apple-demo/actions/runs/50137735381) passed three tests but timed out waiting for the iOS simulator's accessibility service. The CLI never switches pools or retries a failed test on its own.
 
 Use one to eight comma-separated `add` or `reset` actions. After launch and every action, XCTest verifies the counter and saves a screenshot. The CLI follows the exact workflow run and downloads its results, including failures, into `cloud-results/`. Open the reported `index.html` to step through the screens offline. Use the original PNGs, JSON summaries, build logs and Xcode result bundles for further inspection. Artifacts expire on GitHub after three days. An agent on a different server can use the same run ID to fetch them.
 
