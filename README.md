@@ -52,6 +52,8 @@ Use [Run workflow](https://github.com/Frexxty/cloud-apple-demo/actions/workflows
 ./cloud-apple/scripts/apple fetch RUN_ID
 ```
 
+If the Apple silicon queue is full, pass `--intel` to a new test to use the standard Intel runner. No automatic retries are made.
+
 Use one to eight comma-separated `add` or `reset` actions. After launch and every action, XCTest verifies the counter and saves a screenshot. The CLI follows the exact workflow run and downloads its results, including failures, into `cloud-results/`. Open the reported `index.html` to step through the screens offline. Use the original PNGs, JSON summaries, build logs and Xcode result bundles for further inspection. Artifacts expire on GitHub after three days. An agent on a different server can use the same run ID to fetch them.
 
 The demo uses a [standard GitHub-hosted macOS runner in a public repo](https://docs.github.com/en/actions/concepts/billing-and-usage). It refuses private repositories. Keep private code, signing files and credentials out of the demo. [GitHub's Actions terms](https://docs.github.com/en/site-policy/github-terms/github-terms-for-additional-products-and-features#actions) prohibit using Actions as a remote desktop. The screen report replays test evidence and does not provide live control.

@@ -29,13 +29,14 @@ def api(repo, route="", body=None):
     return json.loads(gh(*args, payload=body))
 
 
-def dispatch(repo, platform, mode, steps):
+def dispatch(repo, platform, mode, steps, intel):
     info = api(repo)
     if info.get("visibility") != "public" or info.get("private") is not False:
         raise RuntimeError("Only public demo repositories are supported. No run started.")
     branch = info["default_branch"]
     result = api(repo, "/actions/workflows/apple.yml/dispatches", {
-        "ref": branch, "inputs": {"platform": platform, "mode": mode, "steps": steps},
+        "ref": branch, "inputs": {"platform": platform, "mode": mode, "steps": steps,
+                                 "runner": "intel" if intel else "apple-silicon"},
         "return_run_details": True,
     })
     run_id = result.get("workflow_run_id") or result.get("id")
@@ -101,6 +102,7 @@ def main():
     parser.add_argument("target", nargs="?", help="both, ios or macos for test, otherwise a run ID")
     parser.add_argument("--repo", default=DEFAULT_REPO, help="owner/name of this demo or a trusted public fork")
     parser.add_argument("--unit", action="store_true", help="logic tests only")
+    parser.add_argument("--intel", action="store_true", help="use the standard Intel pool")
     parser.add_argument("--steps", help="comma-separated UI actions, e.g. add,add,reset")
     parser.add_argument("--detach", action="store_true", help="return after dispatch")
     parser.add_argument("--output", type=Path, default=Path("cloud-results"))
@@ -113,17 +115,23 @@ def main():
             parser.error("Choose ios, macos or both")
         if args.steps is not None and (args.unit or not re.fullmatch(r"(?:add|reset)(?:,(?:add|reset)){0,7}", args.steps)):
             parser.error("Choose 1 to 8 UI steps, each add or reset, without --unit")
-        run_id = dispatch(args.repo, platform, "unit" if args.unit else "full", args.steps or "add")
+        run_id = dispatch(args.repo, platform, "unit" if args.unit else "full", args.steps or "add", args.intel)
         if args.detach:
             print(f"https://github.com/{args.repo}/actions/runs/{run_id}")
             return 0
     else:
-        if not args.target or not args.target.isdecimal() or args.unit or args.detach or args.steps is not None:
+        if not args.target or not args.target.isdecimal() or args.unit or args.detach or args.steps is not None or args.intel:
             parser.error("Supply the numeric run ID without test flags")
         run_id = int(args.target)
     run = follow(args.repo, run_id, args.command != "status")
     if args.command != "status":
-        collect(args.repo, run, args.output)
+        try:
+            collect(args.repo, run, args.output)
+        except RuntimeError as error:
+            if "no valid artifacts" not in str(error):
+                raise
+            raise RuntimeError(f"No artifacts available. Check runner annotations or artifact expiry "
+                               f"with gh run view {run_id} -R {args.repo}") from error
     return int(run["status"] == "completed" and run["conclusion"] != "success")
 
 
