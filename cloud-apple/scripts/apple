@@ -76,6 +76,9 @@ def collect(repo, run, root):
             Path(temp).rename(target)
     print(f"Results at {target.resolve()}")
     report = target / "index.html"
+    # Render locally from validated filenames instead of opening a downloaded page.
+    from report import generate
+    generate(target)
     if report.is_file():
         print(f"Screen report at {report.resolve()}")
     for os_name in ("ios", "macos"):

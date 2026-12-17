@@ -22,7 +22,7 @@ permissions:
 jobs:
   test:
     if: github.event.repository.private == false
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -42,6 +42,9 @@ jobs:
           MODE: ${{ inputs.mode }}
           APPLE_STEPS: ${{ inputs.steps }}
         run: bash ../../scripts/test-on-mac.sh "$PLATFORM" "$MODE"
+      - name: Make the offline screen report
+        if: always()
+        run: python3 cloud-apple/scripts/report.py cloud-apple/assets/Counter/cloud-results
       - name: Save results and UI test screenshots
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

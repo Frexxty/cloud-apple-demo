@@ -79,9 +79,11 @@ test_target() (
     }
     if ! destination=$(iphone_destination "$path/destinations.txt"); then
       cat "$path/destinations.txt"
-      # The standard macos-15 image includes the iPhone 16 Pro on iOS 18.5.
-      # Let xcodebuild resolve it while the simulator service finishes starting.
-      destination='platform=iOS Simulator,name=iPhone 16 Pro,OS=18.5'
+      # Let Xcode wait for an installed phone from the selected SDK generation.
+      case "$(xcrun --sdk iphonesimulator --show-sdk-version)" in
+        18.*) destination='platform=iOS Simulator,name=iPhone 16 Pro,OS=18.5' ;;
+        *) destination='platform=iOS Simulator,name=iPhone 17 Pro,OS=latest' ;;
+      esac
     fi
   else
     destination='platform=macOS'
