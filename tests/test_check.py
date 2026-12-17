@@ -61,11 +61,13 @@ exit 43''')
         self.assertFalse((self.app / "AGENTS.md").exists())
 
     def test_local_failure_is_final(self):
-        self.tool("xcrun", 'echo /SDK')
+        self.tool("xcrun", """
+if [ "$1" = simctl ]; then touch "$EVENTS.ready"; fi
+echo /SDK""")
         self.tool("xcodebuild", '''
 case "$*" in
    -version) echo "Xcode 16.4" ;;
-   *-showdestinations) echo "{ platform:iOS Simulator, id:ABCDEFAB-9999-8888-7777-234565432100, OS:18.5, name:iPhone 16 }" ;;
+   *-showdestinations) test -f "$EVENTS.ready" || exit 1; echo "{ platform:iOS Simulator, id:ABCDEFAB-9999-8888-7777-234565432100, OS:18.5, name:iPhone 16 }" ;;
    *) echo "$@" > "$EVENTS"; exit 65 ;;
 esac''')
         self.invoke("test", "ios", "--scheme", "My App", code=65)

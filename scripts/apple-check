@@ -82,7 +82,9 @@ def local_destination(platform, action, options):
     if not (capture("xcrun", "--sdk", sdk, "--show-sdk-path") or "").strip():
         return None
     # XcodeGen-only apps need a generated project before Xcode can list schemes.
-    if Path("project.yml").is_file() and not any(Path(".").glob("*.xcodeproj")) and not any(Path(".").glob("*.xcworkspace")) and not ("-project" in options or "-workspace" in options):
+    if (Path("project.yml").is_file() and not any(Path(".").glob("*.xcodeproj"))
+            and not any(Path(".").glob("*.xcworkspace"))
+            and not ("-project" in options or "-workspace" in options)):
         if not shutil.which("xcodegen"):
             return None
         subprocess.run(["xcodegen", "generate"], check=True)
@@ -90,6 +92,9 @@ def local_destination(platform, action, options):
         return "platform=macOS"
     if action == "build":
         return "generic/platform=iOS Simulator"
+    # Wake CoreSimulator first. A cold Xcode query can list only placeholders
+    # and wrongly send an otherwise local test to a remote Mac.
+    capture("xcrun", "simctl", "list", "devices", "available")
     listing = capture("xcodebuild", *options, "-showdestinations")
     if listing is None:
         raise ValueError("Xcode could not list destinations. Check the scheme, workspace and dependencies locally.")
