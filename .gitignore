@@ -1,0 +1,6 @@
+.research/
+cloud-results/
+*.xcresult/
+*.xcodeproj/
+.DS_Store
+__pycache__/

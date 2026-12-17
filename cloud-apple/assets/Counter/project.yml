@@ -1,0 +1,49 @@
+name: Counter
+options:
+  bundleIdPrefix: dev.cloudapple
+  deploymentTarget:
+    iOS: "17.0"
+    macOS: "14.0"
+settings:
+  base:
+    GENERATE_INFOPLIST_FILE: YES
+    SWIFT_VERSION: "5.0"
+    CODE_SIGN_IDENTITY: "-"
+    CODE_SIGN_STYLE: Manual
+    ENABLE_HARDENED_RUNTIME: NO
+targets:
+  CounterIOS:
+    type: application
+    platform: iOS
+    sources: [App]
+    settings:
+      INFOPLIST_KEY_UILaunchScreen_Generation: YES
+      INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+    scheme:
+      testTargets: [CounterIOSTests, CounterIOSUITests]
+  CounterMac:
+    type: application
+    platform: macOS
+    sources: [App]
+    scheme:
+      testTargets: [CounterMacTests, CounterMacUITests]
+  CounterIOSTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [Tests, App/Counter.swift]
+  CounterMacTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources: [Tests, App/Counter.swift]
+  CounterIOSUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [UITests]
+    dependencies:
+      - target: CounterIOS
+  CounterMacUITests:
+    type: bundle.ui-testing
+    platform: macOS
+    sources: [UITests]
+    dependencies:
+      - target: CounterMac
