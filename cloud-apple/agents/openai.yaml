@@ -1,0 +1,4 @@
+interface:
+  display_name: "Cloud Apple"
+  short_description: "Check Apple apps locally or on a hosted Mac"
+  default_prompt: "Use $cloud-apple to run the appropriate Apple tests and report what passed."
