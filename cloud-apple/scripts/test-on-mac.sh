@@ -49,7 +49,7 @@ for line in open(sys.argv[1]):
     version = tuple(map(int, re.findall(r'\d+',fields.get('OS',''))))
     choices.append((version, fields.get('arch') == 'arm64', fields['name'], device))
 if not choices:
-    sys.exit('No compatible iPhone simulator found. Check destinations.txt and installed runtimes.')
+    sys.exit('No specific iPhone listed yet. Resolving by name.')
 print('platform=iOS Simulator,id=' + max(choices)[-1])
 PY
 }
@@ -71,18 +71,25 @@ test_target() (
     *) echo "Expected an Xcode workspace or project" >&2; exit 2 ;;
   esac
   if [[ "$target" == ios ]]; then
+    # First contact with CoreSimulator can report only the generic placeholder.
+    xcrun simctl list devices available | tee "$path/simulators.txt"
     xcodebuild "${options[@]}" -showdestinations > "$path/destinations.txt" 2>&1 || {
       cat "$path/destinations.txt" >&2
       exit 1
     }
-    destination=$(iphone_destination "$path/destinations.txt") || exit 1
+    if ! destination=$(iphone_destination "$path/destinations.txt"); then
+      cat "$path/destinations.txt"
+      # The standard macos-15 image includes the iPhone 16 Pro on iOS 18.5.
+      # Let xcodebuild resolve it while the simulator service finishes starting.
+      destination='platform=iOS Simulator,name=iPhone 16 Pro,OS=18.5'
+    fi
   else
     destination='platform=macOS'
   fi
   printf '%s\n' "$destination" | tee "$path/destination.txt"
   if [[ "$mode" == unit ]]; then options+=("-only-testing:${chosen}Tests"); fi
   # Disable parallel test clones so the UI seen on the desktop is the one under test.
-  xcodebuild "${options[@]}" -destination "$destination" -parallel-testing-enabled NO \
+  xcodebuild "${options[@]}" -destination "$destination" -destination-timeout 180 -parallel-testing-enabled NO \
     -resultBundlePath "$result" test 2>&1 | tee "$path/build.log" || rc=$?
   printf '%s\n' "$rc" > "$path/xcode-exit.txt"
   if [[ -d "$result" ]]; then
