@@ -442,7 +442,8 @@ def project_files():
 def free_problem(status):
     if not isinstance(status, dict) or status.get("billing_unavailable") or status.get("plan") != "Free":
         return "the account is not on a verified Free plan"
-    minutes = status.get("included_left")
+    # Macbox 0.6 reports only minutes_left. On a Free plan with no credit, those are all included.
+    minutes = status.get("included_left", status.get("minutes_left"))
     if (type(minutes) not in (int, float) or not 0 < minutes <= 100
             or minutes != status.get("minutes_left") or status.get("credit_usd") != 0
             or status.get("auto_top_up") or status.get("auto_topup")):

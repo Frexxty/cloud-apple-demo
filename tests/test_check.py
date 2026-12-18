@@ -96,10 +96,14 @@ esac''')
     def test_billing_blocks(self):
         for change in ({"plan": "Pro"}, {"credit_usd": 1}, {"billing_unavailable": True},
                        {"included_left": None}, {"mini_online": False}, {"auto_top_up": True},
-                       {"minutes_left": 0, "included_left": 0}):
+                       {"minutes_left": 0, "included_left": 0}, {"minutes_left": 0}):
             self.env["PLAN"] = json.dumps({**FREE, **change})
             self.invoke("build", "ios", "--scheme", "App", code=2)
             self.assertFalse(self.log.exists())
+        # The real Macbox 0.6.2 status has no included_left field.
+        real = {k: v for k, v in FREE.items() if k != "included_left"}
+        self.env["PLAN"] = json.dumps({**real, "price_per_minute_usd": 0.1, "billing_unavailable": False})
+        self.invoke("build", "ios", "--scheme", "App", code=43)
 
     def test_no_opt_in_or_unsafe_paths(self):
         del self.env["APPLE_CHECK_MACBOX_FREE"]
