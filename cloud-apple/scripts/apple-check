@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""Apple Check v1: build or test the current app locally or on a free cloud Mac."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+BEGIN = "<!-- apple-check:begin -->"
+END = "<!-- apple-check:end -->"
+RULE = f"""{BEGIN}
+## Apple builds and tests
+
+From the checkout root run `./scripts/apple-check test ios --scheme YourScheme`
+or `./scripts/apple-check test macos --scheme YourScheme`. Substitute the actual
+shared scheme. Use `build` for compilation only. For a nested app, add
+`--dir relative/app`. Pass `--workspace App.xcworkspace` or `--project App.xcodeproj`
+relative to that folder when needed.
+
+The command checks Xcode, the SDK and the test destination first. A local
+compile or test failure is a real result. Fix it without retrying in the cloud.
+If local tooling is unavailable, the command can send the selected folder's
+current Git-visible files to Macbox. Review `./scripts/apple-check preview`
+with the same `--dir` before first use or when sensitive files might change.
+Use remote execution only where the owner has authorized that app and configured
+a free account without a payment method or automatic top-ups. Never enable it
+on the owner's behalf, publish code, buy minutes or change billing to run a test.
+If blocked, report the reason and any checks completed. Include the backend,
+scheme and outcome when reporting results.
+{END}"""
+
+
+def install(root):
+    root = root.resolve(strict=True)
+    if not root.is_dir():
+        raise ValueError("Choose an existing application directory")
+    script = root / "scripts/apple-check"
+    paths = [root / "AGENTS.md", root / "CLAUDE.md"]
+    for path in [root / "scripts", script, *paths]:
+        if path.is_symlink():
+            raise ValueError(f"Refusing to overwrite a symlink: {path}")
+    if script.exists() and script.read_bytes() != Path(__file__).read_bytes():
+        raise ValueError(f"Another script exists at {script}. Review it before replacing.")
+    edits = {}
+    for path in paths:
+        previous = path.read_bytes().decode("utf-8") if path.exists() else ""
+        if BEGIN not in previous and END not in previous:
+            gap = "" if not previous else ("\n" if previous.endswith("\n") else "\n\n")
+            content = previous + gap + RULE + "\n"
+        elif previous.count(BEGIN) == previous.count(END) == 1 and previous.index(BEGIN) < previous.index(END):
+            content = previous.split(BEGIN)[0] + RULE + previous.split(END)[1]
+        else:
+            raise ValueError(f"Ambiguous managed section in {path}")
+        if content != previous:
+            edits[path] = content.encode()
+    script.parent.mkdir(exist_ok=True)
+    if not script.exists():
+        script.write_bytes(Path(__file__).read_bytes())
+    script.chmod(script.stat().st_mode | 0o111)
+    for path, data in edits.items():
+        path.write_bytes(data)
+    print(f"Installed Apple Check in {root}. No upload or account changes.")
+
+
+def capture(*args):
+    try:
+        proc = subprocess.run(args, text=True, capture_output=True, timeout=60)
+    except FileNotFoundError:
+        return None
+    return proc.stdout if not proc.returncode else None
+
+
+def local_destination(platform, action, options):
+    if not (capture("xcodebuild", "-version") or "").startswith("Xcode "):
+        return None
+    sdk = "iphonesimulator" if platform == "ios" else "macosx"
+    if not (capture("xcrun", "--sdk", sdk, "--show-sdk-path") or "").strip():
+        return None
+    # XcodeGen-only apps need a generated project before Xcode can list schemes.
+    if (Path("project.yml").is_file() and not any(Path(".").glob("*.xcodeproj"))
+            and not any(Path(".").glob("*.xcworkspace"))
+            and not ("-project" in options or "-workspace" in options)):
+        if not shutil.which("xcodegen"):
+            return None
+        subprocess.run(["xcodegen", "generate"], check=True)
+    if platform == "macos":
+        return "platform=macOS"
+    if action == "build":
+        return "generic/platform=iOS Simulator"
+    # Wake CoreSimulator first. A cold Xcode query can list only placeholders
+    # and wrongly send an otherwise local test to a remote Mac.
+    capture("xcrun", "simctl", "list", "devices", "available")
+    listing = capture("xcodebuild", *options, "-showdestinations")
+    if listing is None:
+        raise ValueError("Xcode could not list destinations. Check the scheme, workspace and dependencies locally.")
+    choices = []
+    for line in listing.split("Ineligible destinations")[0].splitlines():
+        if not re.search(r"platform:\s*iOS Simulator\s*,", line):
+            continue
+        uid = re.search(r"\bid:\s*([0-9A-Fa-f-]{36})\b", line)
+        version = re.search(r"OS:\s*([0-9.]+)", line)
+        if uid:
+            choices.append(("iPhone" in line, tuple(map(int, version[1].split("."))) if version else (), uid[1]))
+    return "platform=iOS Simulator,id=" + max(choices)[2] if choices else None
+
+
+EXCLUDED = {".git", ".build", ".swiftpm-cache", "node_modules", "Pods", "DerivedData",
+            "build", "cloud-results", "xcuserdata", ".venv", ".ssh", ".aws", ".gnupg"}
+SENSITIVE = re.compile(
+    r"(^\.env($|\.)|^\.(netrc|npmrc|pypirc)$|^id_(rsa|ed25519|ecdsa|dsa)$|"
+    r"\.(p8|p12|pfx|pem|key|mobileprovision|keystore|jks)$|"
+    r"^(secrets?|credentials?|service[-_]?account)([._-]|$))", re.I)
+
+
+def project_files():
+    if capture("git", "rev-parse", "--is-inside-work-tree") != "true\n":
+        raise ValueError("Remote snapshots require a Git checkout to respect ignore rules.")
+    listing = capture("git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ".")
+    if listing is None:
+        raise ValueError("Cannot determine the project file list.")
+    for raw in sorted(set(listing.split("\0")) - {""}):
+        path = Path(raw)
+        if path.is_absolute() or ".." in path.parts or set(path.parts) & EXCLUDED:
+            continue
+        if any(SENSITIVE.search(part) for part in path.parts):
+            continue
+        if any(parent.is_symlink() for parent in (path, *path.parents)):
+            raise ValueError(f"Remote snapshot excludes symlinks. Review {path!s} before continuing.")
+        if not path.exists():
+            continue  # locally deleted tracked file
+        if not stat.S_ISREG(path.stat().st_mode):
+            raise ValueError(f"Unsupported file or submodule: {path}")
+        yield path
+
+
+def require_free(status):
+    if not isinstance(status, dict) or status.get("billing_unavailable") or status.get("plan") != "Free":
+        raise ValueError("A verified Macbox Free plan is required. No upload started.")
+    minutes = status.get("included_left")
+    if (type(minutes) not in (int, float) or not 0 < minutes <= 100
+            or minutes != status.get("minutes_left") or status.get("credit_usd") != 0
+            or status.get("auto_top_up") or status.get("auto_topup")):
+        raise ValueError("No verifiable free-only minutes available. No upload started.")
+    if status.get("mini_online") is not True or status.get("purging") is not False:
+        raise ValueError("The cloud Mac is not ready. No upload started.")
+
+
+def run_remote(args, flags):
+    allowed = (os.environ.get("APPLE_CHECK_MACBOX_FREE") == "1" or
+               capture("git", "config", "--local", "--get", "cloudapple.macboxFree") == "true\n")
+    if not allowed:
+        raise ValueError("No usable local Xcode destination and no remote opt-in. "
+                         "Run apple-check preview and review the free Macbox setup with the project owner.")
+    if not shutil.which("macbox"):
+        raise ValueError("Missing Macbox CLI. See https://macbox.ai/docs/")
+    status = capture("macbox", "status", "--json")
+    if not status:
+        raise ValueError("Cannot verify Macbox status. Check macbox login or the server's MACBOX_API_KEY.")
+    require_free(json.loads(status))
+    # A private temporary checkout bounds the transfer to the selected folder.
+    # Git history, remotes, ignored configs and deleted files stay out.
+    with tempfile.TemporaryDirectory(prefix="apple-check-") as directory:
+        stage = Path(directory)
+        items = list(project_files())
+        if not items:
+            raise ValueError("Empty remote snapshot")
+        for path in items:
+            target = stage / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, target)
+            target.chmod(path.stat().st_mode & 0o777)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        subprocess.run(["git", "init", "-q"], cwd=stage, env=env, check=True)
+        # A tracked file can match the current ignore list. Keep it in the snapshot.
+        subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "add", "-f", "--", "."],
+                       cwd=stage, env=env, check=True)
+        # Macbox infers the target platform from the scheme.
+        print(f"Macbox Free · {args.action} · {args.scheme} · {len(items)} staged files", flush=True)
+        return subprocess.run(["macbox", args.action, *flags], cwd=stage, env=env).returncode
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    commands.add_parser("install").add_argument("root", type=Path)
+    for action in ("build", "test", "preview"):
+        cmd = commands.add_parser(action)
+        cmd.add_argument("--dir", type=Path, default=Path("."))
+        if action == "preview":
+            continue
+        cmd.add_argument("platform", choices=("ios", "macos"))
+        cmd.add_argument("--scheme", required=True)
+        group = cmd.add_mutually_exclusive_group()
+        group.add_argument("--workspace")
+        group.add_argument("--project")
+        if action == "test":
+            cmd.add_argument("--only-testing")
+    args = parser.parse_args()
+    if args.action == "install":
+        install(args.root)
+        return 0
+    if not args.dir.resolve().is_relative_to(Path.cwd().resolve()):
+        raise ValueError("--dir must be within the current folder")
+    os.chdir(args.dir)
+    if args.action == "preview":
+        for path in project_files():
+            print(json.dumps(str(path), ensure_ascii=False))
+        return 0
+    local, remote = ["-scheme", args.scheme], ["--scheme", args.scheme]
+    for flag in ("project", "workspace"):
+        value = getattr(args, flag)
+        if value:
+            if Path(value).is_absolute() or ".." in Path(value).parts:
+                raise ValueError(f"--{flag} must be relative to the selected folder")
+            local += ["-" + flag, value]
+            remote += ["--" + flag, value]
+    destination = local_destination(args.platform, args.action, local)
+    if getattr(args, "only_testing", None):
+        local.append("-only-testing:" + args.only_testing)
+        remote += ["--only-testing", args.only_testing]
+    if destination:
+        print(f"Local Xcode · {args.action} · {args.scheme} · {destination}", flush=True)
+        return subprocess.run(["xcodebuild", *local, "-destination", destination, args.action]).returncode
+    return run_remote(args, remote)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"apple-check: {error}", file=sys.stderr)
+        sys.exit(2)

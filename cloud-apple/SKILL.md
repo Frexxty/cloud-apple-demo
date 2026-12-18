@@ -1,18 +1,45 @@
 ---
 name: cloud-apple
-description: Build and test a native iOS or macOS app with Apple Check, or run the public SwiftUI counter demo on GitHub Actions and inspect its screenshots.
+description: Build and test native iOS and macOS apps from any machine, choosing local Xcode or an authorized cloud Mac; use for Swift/Xcode projects and Apple-platform test runs.
 ---
 
-## Existing app
+## Check an existing app
 
-Use the app checkout's own `scripts/apple-check` from its root. Read its agent instructions for project-specific schemes and setup. Run `./scripts/apple-check test ios --scheme App` or `./scripts/apple-check test macos --scheme AppMac`. Use `build` for compilation only. For a nested app, add `--dir relative/app` consistently. Workspace and project paths are relative to that directory.
+First read the app's `AGENTS.md`, `CLAUDE.md`, Xcode project or workspace, and schemes. If the app does not have Apple Check yet, install it with the `scripts/apple-check` helper beside this skill's `SKILL.md`:
 
-The command probes Xcode before using a cloud service. A build or test failure should be investigated on the backend that produced it. If cloud fallback is authorized, review `./scripts/apple-check preview` first. Keep credentials and unrelated files out of the selected folder. Never send an app to the public counter demo. An unavailable free plan or missing opt-in is a reason to report a blocked check, not to change billing.
+```sh
+python3 /path/to/cloud-apple/scripts/apple-check install /path/to/app
+```
+
+The installer adds a local command and managed guidance to the app's agent instructions. Keep existing project instructions and review its changes.
+
+From the app checkout root, run the matching shared scheme:
+
+```sh
+./scripts/apple-check test ios --scheme App
+./scripts/apple-check test macos --scheme AppMac
+./scripts/apple-check build ios --scheme App
+```
+
+Use `--dir relative/app` for nested projects and `--workspace App.xcworkspace` or `--project App.xcodeproj` when needed. The command checks for local Xcode, SDKs and an iOS Simulator before selecting a backend. Preserve its exit status and report the machine, scheme and result.
+
+## Cloud builds and simulators
+
+On Linux, Xcode commands require a remote Mac. Apple Check can use Macbox when that app has explicitly opted in. Run its `preview` command with the same `--dir` before the first upload. Confirm the selected files and the owner's intended account. Macbox status must verify a Free plan, unused included minutes, no paid balance and an available Mac. If the account cannot prove these conditions, stop and report what is missing. Do not configure billing or opt in on the owner's behalf.
+
+A cloud run sends current tracked files and untracked, non-ignored files from the chosen Git folder, including uncommitted edits. Git history, ignored files, common secrets, dependencies and generated output are filtered, though the filters cannot find every secret. Review the file preview and project configuration. Never include another app in the selected directory. If a cloud build or test fails, report that failure without rerunning the same failed check locally.
+
+For a live iOS Simulator, use the authorized Macbox account's `macbox run`, `macbox view` and `macbox ui` commands, or its MCP tools. The link allows whoever has it to control the app. Macbox supports native macOS build and test commands, but its live simulator view is for iOS.
 
 ## Public counter demo
 
-The skill's own `scripts/apple` runs the **committed counter sample only**. It uses Python 3 and an authenticated GitHub CLI. It does not sync local edits.
+The `scripts/apple` helper included with this skill runs a fixed SwiftUI counter sample in the public `Frexxty/cloud-apple-demo` repository on GitHub Actions. It never uploads the current project. Use it only to demonstrate or troubleshoot the runner workflow.
 
-- Run `scripts/apple test both --steps add,add,reset` for both UI flows, or `scripts/apple test ios --unit` for iPhone logic tests.
-- Use `--detach` for a long queue. Pass the printed run ID to `scripts/apple status ID` or `scripts/apple fetch ID` on any authorized server. Use the same `--repo OWNER/NAME` for a trusted public fork.
-- Inspect the reported tests, saved screenshots and build logs. Describe the actual destination and results. The screen report replays test steps. It is not a live desktop.
+```sh
+/path/to/cloud-apple/scripts/apple test both --steps add,add,reset
+/path/to/cloud-apple/scripts/apple test ios --unit
+/path/to/cloud-apple/scripts/apple test both --detach
+/path/to/cloud-apple/scripts/apple fetch RUN_ID
+```
+
+The CLI needs an authenticated GitHub CLI and Python 3. Use `--repo OWNER/NAME` for a trusted public fork. For a detached run, save the printed run ID for `status` or `fetch`. The report and screenshots show the committed counter sample. They do not represent another app or provide live screen control.

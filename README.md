@@ -60,7 +60,7 @@ The demo uses a [standard GitHub-hosted macOS runner in a public repo](https://d
 
 ## Agent skill and local tests
 
-Copy the [cloud-apple](cloud-apple/SKILL.md) directory into an agent's supported skills directory for the optional demo commands. The app installer works independently of the skill.
+Copy the complete [cloud-apple skill](cloud-apple/) directory into an agent's supported skills directory. It includes the local-first Apple Check installer and the public demo helper. The installer works independently of the skill.
 
 ```sh
 python3 -m unittest discover -s tests -v
