@@ -1,0 +1,13 @@
+#!/bin/sh
+# Apple Check runs this before Xcode. The sample needs XcodeGen to make its project.
+set -eu
+command -v xcodegen >/dev/null && exit 0
+work=$(mktemp -d)
+curl -fsSL --retry 3 https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip -o "$work/x.zip"
+echo "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  $work/x.zip" | shasum -a 256 -c -
+unzip -q "$work/x.zip" -d "$work"
+mkdir -p "$APPLE_CHECK_TOOLS/share"
+rm -rf "$APPLE_CHECK_TOOLS/share/xcodegen"
+mv "$work/xcodegen" "$APPLE_CHECK_TOOLS/share/xcodegen"
+printf '#!/bin/sh\nexec "%s" "$@"\n' "$APPLE_CHECK_TOOLS/share/xcodegen/bin/xcodegen" > "$APPLE_CHECK_TOOLS/xcodegen"
+chmod 755 "$APPLE_CHECK_TOOLS/xcodegen"

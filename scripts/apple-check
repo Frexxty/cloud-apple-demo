@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Apple Check v1: build or test the current app locally or on a free cloud Mac."""
+"""Apple Check v2: build or test an Apple app on local Xcode, a free Macbox Mac or GitHub Actions."""
 import argparse
 import json
 import os
@@ -10,42 +10,168 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 BEGIN = "<!-- apple-check:begin -->"
 END = "<!-- apple-check:end -->"
 RULE = f"""{BEGIN}
 ## Apple builds and tests
 
+Run `./scripts/apple-check doctor` first. It lists which backends work on this
+machine and what is missing for the others.
+
 From the checkout root run `./scripts/apple-check test ios --scheme YourScheme`
 or `./scripts/apple-check test macos --scheme YourScheme`. Substitute the actual
 shared scheme. Use `build` for compilation only. For a nested app, add
 `--dir relative/app`. Pass `--workspace App.xcworkspace` or `--project App.xcodeproj`
-relative to that folder when needed.
+relative to that folder when needed. Pick a simulator with `--device "iPhone Duo"`.
 
-The command checks Xcode, the SDK and the test destination first. A local
-compile or test failure is a real result. Fix it without retrying in the cloud.
-If local tooling is unavailable, the command can send the selected folder's
-current Git-visible files to Macbox. Review `./scripts/apple-check preview`
-with the same `--dir` before first use or when sensitive files might change.
-Use remote execution only where the owner has authorized that app and configured
-a free account without a payment method or automatic top-ups. Never enable it
-on the owner's behalf, publish code, buy minutes or change billing to run a test.
-If blocked, report the reason and any checks completed. Include the backend,
-scheme and outcome when reporting results.
+Backends, in the order `--backend auto` tries them:
+
+- Local Xcode. A local compile or test failure is a real result. Fix it without
+  retrying elsewhere.
+- Macbox, only when the owner opted this checkout in. It uploads the selected
+  folder's Git-visible files. Review `./scripts/apple-check preview` first.
+- GitHub Actions, only with `--backend github` or the owner's opt-in. It runs the
+  pushed commit in this public repository, so commit and push first, with the
+  owner's approval. Results land in `.git/apple-check/`.
+
+Work that must happen before Xcode (generated code, native libraries, stub
+packages) belongs in an executable `.apple-check/setup` in the app folder.
+
+Never enable a backend on the owner's behalf, publish code, sign in to a
+service, buy minutes or change billing to run a test. If blocked, report the
+`doctor` output. Include the backend, scheme, device and outcome in reports.
 {END}"""
 
+WORKFLOW_PATH = Path(".github/workflows/apple-check.yml")
+# duoctl v0.2.1 folds the iPhone Duo simulator through private simulator APIs.
+DUOCTL_COMMIT = "c6ff3e961a9858fb061907448e702d7d1617dc4a"
+WORKFLOW = """\
+# Installed by Apple Check. Runs one build or test on a standard GitHub-hosted Mac.
+name: Apple Check
+run-name: Apple Check · ${{ inputs.action }} ${{ inputs.platform }} · ${{ inputs.scheme }}
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        type: choice
+        options: [test, build]
+        default: test
+      platform:
+        type: choice
+        options: [ios, macos]
+        default: ios
+      scheme:
+        type: string
+        required: true
+      dir:
+        description: App folder relative to the repository root
+        type: string
+        default: .
+      container:
+        description: Optional App.xcworkspace or App.xcodeproj inside that folder
+        type: string
+        default: ""
+      device:
+        description: Optional iOS simulator name, such as iPhone Duo
+        type: string
+        default: ""
+      fold:
+        description: iPhone Duo hinge position. Anything but none installs duoctl.
+        type: choice
+        options: [none, open, closed, half]
+        default: none
+      only_testing:
+        type: string
+        default: ""
+      runner:
+        description: Standard hosted Mac image
+        type: choice
+        options: [xcode-27, macos-26]
+        default: xcode-27
+permissions:
+  contents: read
+jobs:
+  apple:
+    # Standard macOS runners are free only for public repositories.
+    if: github.event.repository.private == false
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install duoctl
+        if: inputs.fold != 'none'
+        working-directory: ${{ runner.temp }}
+        run: |
+          git clone --quiet https://github.com/skarol/duoctl.git
+          git -C duoctl checkout --quiet DUOCTL_COMMIT # v0.2.1
+          echo "$RUNNER_TEMP/duoctl/bin" >> "$GITHUB_PATH"
+      - name: Run Apple Check
+        env:
+          ACTION: ${{ inputs.action }}
+          PLATFORM: ${{ inputs.platform }}
+          SCHEME: ${{ inputs.scheme }}
+          APP_DIR: ${{ inputs.dir }}
+          CONTAINER: ${{ inputs.container }}
+          DEVICE: ${{ inputs.device }}
+          FOLD: ${{ inputs.fold }}
+          ONLY_TESTING: ${{ inputs.only_testing }}
+        run: |
+          args=("$ACTION" "$PLATFORM" --backend local --scheme "$SCHEME" --dir "$APP_DIR" --results "$RUNNER_TEMP/apple-results")
+          case "$CONTAINER" in
+            "") ;;
+            *.xcworkspace) args+=(--workspace "$CONTAINER") ;;
+            *.xcodeproj) args+=(--project "$CONTAINER") ;;
+            *) echo "container must end in .xcworkspace or .xcodeproj" >&2; exit 2 ;;
+          esac
+          if [ -n "$DEVICE" ]; then args+=(--device "$DEVICE"); fi
+          if [ "$FOLD" != none ]; then args+=(--fold "$FOLD"); fi
+          if [ -n "$ONLY_TESTING" ]; then args+=(--only-testing "$ONLY_TESTING"); fi
+          python3 scripts/apple-check "${args[@]}"
+      - name: Save results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: apple-check-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/apple-results/
+          retention-days: 3
+          if-no-files-found: warn
+""".replace("DUOCTL_COMMIT", DUOCTL_COMMIT)
 
-def install(root):
+SETUP = Path(".apple-check/setup")
+TOOLS = Path.home() / ".cache/apple-check/bin"
+SNAP = re.compile(r"APPLE-CHECK-SNAP ([A-Za-z0-9_.-]{1,64})\s*$")
+
+
+class Exit(Exception):
+    """Stop with a specific exit status after printing a message."""
+    def __init__(self, code, message=""):
+        super().__init__(message)
+        self.code = code
+
+
+def install(root, github):
     root = root.resolve(strict=True)
     if not root.is_dir():
         raise ValueError("Choose an existing application directory")
     script = root / "scripts/apple-check"
+    workflow = root / WORKFLOW_PATH
     paths = [root / "AGENTS.md", root / "CLAUDE.md"]
-    for path in [root / "scripts", script, *paths]:
+    for path in [root / "scripts", script, *paths, *([workflow] if github else [])]:
         if path.is_symlink():
             raise ValueError(f"Refusing to overwrite a symlink: {path}")
-    if script.exists() and script.read_bytes() != Path(__file__).read_bytes():
-        raise ValueError(f"Another script exists at {script}. Review it before replacing.")
+    mine = Path(__file__).read_bytes()
+    if script.exists():
+        old = script.read_bytes()
+        # Replace earlier Apple Check versions. Anything else needs a human.
+        if old != mine and b'"""Apple Check v' not in old[:200]:
+            raise ValueError(f"Another script exists at {script}. Review it before replacing.")
+    if github and workflow.exists() and workflow.read_text() != WORKFLOW:
+        if "# Installed by Apple Check." not in workflow.read_text()[:100]:
+            raise ValueError(f"Another workflow exists at {workflow}. Review it before replacing.")
     edits = {}
     for path in paths:
         previous = path.read_bytes().decode("utf-8") if path.exists() else ""
@@ -59,55 +185,212 @@ def install(root):
         if content != previous:
             edits[path] = content.encode()
     script.parent.mkdir(exist_ok=True)
-    if not script.exists():
-        script.write_bytes(Path(__file__).read_bytes())
+    script.write_bytes(mine)
     script.chmod(script.stat().st_mode | 0o111)
+    if github:
+        workflow.parent.mkdir(parents=True, exist_ok=True)
+        workflow.write_text(WORKFLOW)
     for path, data in edits.items():
         path.write_bytes(data)
-    print(f"Installed Apple Check in {root}. No upload or account changes.")
+    extra = f" and {WORKFLOW_PATH}" if github else ""
+    print(f"Installed Apple Check{extra} in {root}. No upload or account changes.")
 
 
-def capture(*args):
+def capture(*args, cwd=None, timeout=60):
     try:
-        proc = subprocess.run(args, text=True, capture_output=True, timeout=60)
-    except FileNotFoundError:
+        proc = subprocess.run(args, text=True, capture_output=True, timeout=timeout, cwd=cwd)
+    except (FileNotFoundError, subprocess.TimeoutExpired):
         return None
     return proc.stdout if not proc.returncode else None
 
 
-def local_destination(platform, action, options):
-    if not (capture("xcodebuild", "-version") or "").startswith("Xcode "):
-        return None
+# ---------------------------------------------------------------- local Xcode
+
+def xcode_problem(platform):
+    version = capture("xcodebuild", "-version") or ""
+    if not version.startswith("Xcode "):
+        return "Xcode is not installed here"
     sdk = "iphonesimulator" if platform == "ios" else "macosx"
     if not (capture("xcrun", "--sdk", sdk, "--show-sdk-path") or "").strip():
-        return None
+        return f"Xcode has no {sdk} SDK"
+    return None
+
+
+def run_setup(platform, action):
+    if not SETUP.exists():
+        return
+    if SETUP.is_symlink() or not SETUP.is_file() or not os.access(SETUP, os.X_OK):
+        raise ValueError(f"{SETUP} must be an executable file")
+    TOOLS.mkdir(parents=True, exist_ok=True)
+    print(f"Running {SETUP}", flush=True)
+    env = {**os.environ, "APPLE_CHECK_PLATFORM": platform, "APPLE_CHECK_ACTION": action,
+           "APPLE_CHECK_TOOLS": str(TOOLS)}
+    rc = subprocess.run([str(SETUP.resolve())], env=env).returncode
+    if rc:
+        raise Exit(rc, f"{SETUP} failed with exit {rc}. Xcode did not run.")
+
+
+def generate_project(options):
     # XcodeGen-only apps need a generated project before Xcode can list schemes.
     if (Path("project.yml").is_file() and not any(Path(".").glob("*.xcodeproj"))
             and not any(Path(".").glob("*.xcworkspace"))
             and not ("-project" in options or "-workspace" in options)):
         if not shutil.which("xcodegen"):
-            return None
+            raise ValueError("project.yml needs XcodeGen. Install it in .apple-check/setup "
+                             "into $APPLE_CHECK_TOOLS.")
         subprocess.run(["xcodegen", "generate"], check=True)
-    if platform == "macos":
-        return "platform=macOS"
-    if action == "build":
-        return "generic/platform=iOS Simulator"
-    # Wake CoreSimulator first. A cold Xcode query can list only placeholders
-    # and wrongly send an otherwise local test to a remote Mac.
-    capture("xcrun", "simctl", "list", "devices", "available")
-    listing = capture("xcodebuild", *options, "-showdestinations")
+
+
+def version_key(text):
+    return tuple(int(part) for part in re.findall(r"\d+", text or ""))
+
+
+def simulator_choices(options):
+    """Eligible iOS simulators as (version, name, udid)."""
+    # Wake CoreSimulator first. A cold Xcode query can list only placeholders.
+    devices = capture("xcrun", "simctl", "list", "devices", "available", "-j")
+    listing = capture("xcodebuild", *options, "-showdestinations", timeout=180)
     if listing is None:
-        raise ValueError("Xcode could not list destinations. Check the scheme, workspace and dependencies locally.")
+        raise ValueError("Xcode could not list destinations. Check the scheme, workspace and setup.")
     choices = []
     for line in listing.split("Ineligible destinations")[0].splitlines():
         if not re.search(r"platform:\s*iOS Simulator\s*,", line):
             continue
         uid = re.search(r"\bid:\s*([0-9A-Fa-f-]{36})\b", line)
-        version = re.search(r"OS:\s*([0-9.]+)", line)
-        if uid:
-            choices.append(("iPhone" in line, tuple(map(int, version[1].split("."))) if version else (), uid[1]))
-    return "platform=iOS Simulator,id=" + max(choices)[2] if choices else None
+        name = re.search(r"\bname:\s*([^,}]+)", line)
+        if uid and name:
+            choices.append((version_key((re.search(r"OS:\s*([0-9.]+)", line) or [""])[0]),
+                            name[1].strip(), uid[1]))
+    if not choices and devices:
+        # Fall back to CoreSimulator's own list. Xcode rejects an ineligible pick.
+        for runtime, items in json.loads(devices).get("devices", {}).items():
+            match = re.search(r"SimRuntime\.iOS-([\d-]+)$", runtime)
+            for item in items if match else ():
+                choices.append((version_key(match[1]), item["name"], item["udid"]))
+    return choices
 
+
+def pick_simulator(choices, device):
+    if device:
+        choices = [c for c in choices if c[1] == device]
+    else:
+        choices = [c for c in choices if c[1].startswith("iPhone")] or choices
+    return max(choices) if choices else None
+
+
+def local_plan(args, options):
+    """Return (destination, udid) for local Xcode, or (None, reason)."""
+    problem = xcode_problem(args.platform)
+    if problem:
+        return None, problem
+    run_setup(args.platform, args.action)
+    generate_project(options)
+    if args.platform == "macos":
+        return "platform=macOS", None
+    if args.action == "build" and not args.device:
+        return "generic/platform=iOS Simulator", None
+    choice = pick_simulator(simulator_choices(options), args.device)
+    if not choice:
+        wanted = f"an {args.device} simulator" if args.device else "an iOS simulator"
+        return None, f"Xcode has no {wanted} for this scheme"
+    return f"platform=iOS Simulator,id={choice[2]}", choice[2]
+
+
+def fold(udid, position):
+    if not shutil.which("duoctl"):
+        raise ValueError("--fold needs duoctl on PATH. See https://github.com/skarol/duoctl")
+    subprocess.run(["xcrun", "simctl", "boot", udid], capture_output=True)
+    subprocess.run(["xcrun", "simctl", "bootstatus", udid, "-b"], check=True, capture_output=True)
+    word = {"open": "open", "closed": "close", "half": "half"}[position]
+    subprocess.run(["duoctl", "-d", udid, word], check=True)
+    return capture("duoctl", "-d", udid, "state")
+
+
+def capture_screens(udid, folder, prefix):
+    """Screenshot every simulator display and record which one is on."""
+    raw = capture("xcrun", "devicectl", "device", "info", "displays", "-d", udid, "--json-output", "-")
+    try:
+        displays = [d for d in json.loads(raw)["result"]["displays"]
+                    if str(d.get("name", "")).startswith("LCD")]
+    except (TypeError, ValueError, KeyError):
+        displays = []
+    folder.mkdir(parents=True, exist_ok=True)
+    record = []
+    if len(displays) < 2:
+        target = folder / f"{prefix}.png"
+        ok = subprocess.run(["xcrun", "simctl", "io", udid, "screenshot", str(target)],
+                            capture_output=True).returncode == 0
+        record.append({"file": target.name, "screen": "main", "active": True, "captured": ok})
+    else:
+        for display in displays:
+            screen = "cover" if display.get("primary") else "inner"
+            target = folder / f"{prefix}-{screen}.png"
+            ok = subprocess.run(["xcrun", "simctl", "io", udid, "screenshot",
+                                 f"--display={display['displayId']}", str(target)],
+                                capture_output=True).returncode == 0
+            # The display that is off still saves, as a black image.
+            record.append({"file": target.name, "screen": screen,
+                           "active": bool(display.get("active")), "captured": ok})
+    log = folder / "screens.json"
+    previous = json.loads(log.read_text()) if log.is_file() else []
+    log.write_text(json.dumps(previous + [{"name": prefix, "shots": record}], indent=2))
+    active = [shot["file"] for shot in record if shot["active"] and shot["captured"]]
+    print(f"apple-check: screen {prefix}: {', '.join(active) or 'no active display captured'}", flush=True)
+
+
+def run_local(args, options, destination, udid):
+    out = None
+    command = ["xcodebuild", *options, "-destination", destination]
+    if args.results:
+        out = args.results.resolve() / args.platform
+        if out.exists():
+            raise ValueError(f"Pick an unused result directory: {out}")
+        out.mkdir(parents=True)
+        (out / "toolchain.txt").write_text(capture("xcodebuild", "-version") or "")
+        (out / "destination.txt").write_text(destination + "\n")
+        command += ["-resultBundlePath", str(out / "Result.xcresult")]
+    if args.fold:
+        state = fold(udid, args.fold)
+        if out and state:
+            (out / "fold.json").write_text(state)
+    if args.action == "test":
+        command += ["-destination-timeout", "180", "-parallel-testing-enabled", "NO"]
+    command.append(args.action)
+    label = f" · {args.device}" if args.device else ""
+    print(f"Local Xcode · {args.action} · {args.scheme}{label} · {destination}", flush=True)
+    log = open(out / "build.log", "w") if out else None
+    env = dict(os.environ)
+    if out and udid:
+        env["TEST_RUNNER_APPLE_CHECK_SNAP"] = "1"  # xcodebuild passes it to tests as APPLE_CHECK_SNAP
+    proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                            bufsize=1, env=env)
+    for line in proc.stdout:
+        sys.stdout.write(line)
+        if log:
+            log.write(line)
+        match = SNAP.search(line)
+        # A test asks for a host screenshot. It pauses while this runs.
+        if match and out and udid:
+            capture_screens(udid, out / "screens", match[1])
+    rc = proc.wait()
+    if log:
+        log.close()
+    if out:
+        (out / "xcode-exit.txt").write_text(f"{rc}\n")
+        if udid:
+            capture_screens(udid, out / "screens", "final")
+        bundle = out / "Result.xcresult"
+        if bundle.is_dir() and args.action == "test":
+            summary = capture("xcrun", "xcresulttool", "get", "test-results", "summary", "--path", str(bundle))
+            if summary:
+                (out / "summary.json").write_text(summary)
+            subprocess.run(["xcrun", "xcresulttool", "export", "attachments", "--path", str(bundle),
+                            "--output-path", str(out / "attachments")], capture_output=True)
+        print(f"Results at {out}")
+    return rc
+
+
+# ---------------------------------------------------------------- Macbox
 
 EXCLUDED = {".git", ".build", ".swiftpm-cache", "node_modules", "Pods", "DerivedData",
             "build", "cloud-results", "xcuserdata", ".venv", ".ssh", ".aws", ".gnupg"}
@@ -138,30 +421,45 @@ def project_files():
         yield path
 
 
-def require_free(status):
+def free_problem(status):
     if not isinstance(status, dict) or status.get("billing_unavailable") or status.get("plan") != "Free":
-        raise ValueError("A verified Macbox Free plan is required. No upload started.")
+        return "the account is not on a verified Free plan"
     minutes = status.get("included_left")
     if (type(minutes) not in (int, float) or not 0 < minutes <= 100
             or minutes != status.get("minutes_left") or status.get("credit_usd") != 0
             or status.get("auto_top_up") or status.get("auto_topup")):
-        raise ValueError("No verifiable free-only minutes available. No upload started.")
+        return "no verifiable free-only minutes are left"
     if status.get("mini_online") is not True or status.get("purging") is not False:
-        raise ValueError("The cloud Mac is not ready. No upload started.")
+        return "the cloud Mac is not ready"
+    return None
+
+
+def macbox_opted_in():
+    return (os.environ.get("APPLE_CHECK_MACBOX_FREE") == "1" or
+            capture("git", "config", "--local", "--get", "cloudapple.macboxFree") == "true\n")
+
+
+def macbox_problem():
+    if not macbox_opted_in():
+        return "this checkout has no Macbox opt-in"
+    if not shutil.which("macbox"):
+        return "the Macbox CLI is not installed (https://macbox.ai/docs/)"
+    status = capture("macbox", "status", "--json")
+    if not status:
+        return "Macbox is not signed in here (macbox login or MACBOX_API_KEY)"
+    try:
+        problem = free_problem(json.loads(status))
+    except ValueError:
+        return "Macbox status was not JSON"
+    return f"Macbox: {problem}" if problem else None
 
 
 def run_remote(args, flags):
-    allowed = (os.environ.get("APPLE_CHECK_MACBOX_FREE") == "1" or
-               capture("git", "config", "--local", "--get", "cloudapple.macboxFree") == "true\n")
-    if not allowed:
-        raise ValueError("No usable local Xcode destination and no remote opt-in. "
-                         "Run apple-check preview and review the free Macbox setup with the project owner.")
-    if not shutil.which("macbox"):
-        raise ValueError("Missing Macbox CLI. See https://macbox.ai/docs/")
-    status = capture("macbox", "status", "--json")
-    if not status:
-        raise ValueError("Cannot verify Macbox status. Check macbox login or the server's MACBOX_API_KEY.")
-    require_free(json.loads(status))
+    problem = macbox_problem()
+    if problem:
+        raise ValueError(f"{problem}. No upload started.")
+    if args.device or args.fold or args.results:
+        raise ValueError("--device, --fold and --results work on local Xcode and GitHub only.")
     # A private temporary checkout bounds the transfer to the selected folder.
     # Git history, remotes, ignored configs and deleted files stay out.
     with tempfile.TemporaryDirectory(prefix="apple-check-") as directory:
@@ -184,33 +482,206 @@ def run_remote(args, flags):
         return subprocess.run(["macbox", args.action, *flags], cwd=stage, env=env).returncode
 
 
+# ---------------------------------------------------------------- GitHub Actions
+
+def gh(*args, payload=None):
+    try:
+        proc = subprocess.run(["gh", *map(str, args)], input=json.dumps(payload) if payload else None,
+                              text=True, capture_output=True,
+                              env={**os.environ, "GH_PROMPT_DISABLED": "1"})
+    except FileNotFoundError:
+        raise ValueError("the GitHub CLI (gh) is not installed") from None
+    if proc.returncode:
+        raise ValueError(proc.stderr.strip() or proc.stdout.strip() or "GitHub CLI failed")
+    return proc.stdout
+
+
+def api(route, body=None):
+    args = ["api", "--hostname", "github.com", route]
+    if body is not None:
+        args += ["--method", "POST", "--input", "-"]
+    return json.loads(gh(*args, payload=body))
+
+
+def github_opted_in():
+    return capture("git", "config", "--local", "--get", "cloudapple.github") == "true\n"
+
+
+def github_target():
+    """Return (repo, branch, sha, git_dir) or raise ValueError naming what is missing."""
+    if not shutil.which("gh"):
+        raise ValueError("the GitHub CLI (gh) is not installed")
+    if capture("gh", "auth", "token", "--hostname", "github.com") is None:
+        user = os.environ.get("USER") or str(os.getuid())
+        raise ValueError(f"gh is not signed in to github.com for the local user {user}. "
+                         "The owner can run gh auth login as that user")
+    url = (capture("git", "remote", "get-url", "origin") or "").strip()
+    match = re.fullmatch(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)"
+                         r"([\w.-]+/[\w.-]+?)(?:\.git)?/?", url)
+    if not match:
+        raise ValueError("the origin remote is not a GitHub repository")
+    repo = match[1]
+    info = api(f"repos/{repo}")
+    if info.get("private") is not False:
+        raise ValueError(f"{repo} is private. GitHub mode runs only in public repositories, "
+                         "where standard macOS runners are free")
+    branch = (capture("git", "symbolic-ref", "--short", "HEAD") or "").strip()
+    if not branch:
+        raise ValueError("HEAD is detached. Check out a pushed branch")
+    if capture("git", "status", "--porcelain", "--", ".") not in ("",):
+        raise ValueError("the app folder has uncommitted changes. GitHub tests the pushed commit, "
+                         "so commit and push first (with the owner's approval)")
+    sha = capture("git", "rev-parse", "HEAD").strip()
+    try:
+        remote = api(f"repos/{repo}/commits/{branch}")["sha"]
+    except ValueError:
+        remote = None
+    if remote != sha:
+        raise ValueError(f"HEAD {sha[:12]} is not the head of {repo}@{branch} on GitHub. Push it first")
+    try:
+        api(f"repos/{repo}/contents/{WORKFLOW_PATH}?ref={branch}")
+    except ValueError:
+        raise ValueError(f"{WORKFLOW_PATH} is not on {branch}. Run apple-check install --github, "
+                         "then commit and push it") from None
+    git_dir = Path(capture("git", "rev-parse", "--absolute-git-dir").strip())
+    return repo, branch, sha, git_dir
+
+
+def run_github(args):
+    repo, branch, sha, git_dir = github_target()
+    top = Path(capture("git", "rev-parse", "--show-toplevel").strip())
+    folder = Path.cwd().resolve().relative_to(top.resolve()).as_posix() or "."
+    inputs = {"action": args.action, "platform": args.platform, "scheme": args.scheme, "dir": folder,
+              "container": args.workspace or args.project or "", "device": args.device or "",
+              "fold": args.fold or "none", "only_testing": getattr(args, "only_testing", None) or "",
+              "runner": args.runner}
+    result = api(f"repos/{repo}/actions/workflows/{WORKFLOW_PATH.name}/dispatches",
+                 {"ref": branch, "inputs": inputs, "return_run_details": True})
+    run_id = result.get("workflow_run_id") or result.get("id")
+    if not str(run_id).isdigit():
+        raise ValueError("GitHub returned no run ID. Check Actions before retrying.")
+    print(f"GitHub Actions · {args.action} · {args.scheme} · {repo}@{sha[:12]} · {args.runner}")
+    print(f"https://github.com/{repo}/actions/runs/{run_id}", flush=True)
+    end, last = time.monotonic() + 3600, None
+    while True:
+        run = api(f"repos/{repo}/actions/runs/{run_id}")
+        state = run.get("conclusion") or run["status"]
+        if state != last:
+            print(f"{run['head_sha'][:12]}  attempt {run['run_attempt']}  {state}", flush=True)
+            last = state
+        if run["status"] == "completed":
+            break
+        if time.monotonic() > end:
+            raise ValueError(f"Still running after an hour. See https://github.com/{repo}/actions/runs/{run_id}")
+        time.sleep(15)
+    if run["head_sha"] != sha:
+        print(f"apple-check: warning: the run tested {run['head_sha'][:12]}, not {sha[:12]}", file=sys.stderr)
+    target = git_dir / "apple-check" / f"{run_id}-{run['run_attempt']}"
+    if not target.exists():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            gh("run", "download", run_id, "-R", repo, "--name",
+               f"apple-check-{run_id}-{run['run_attempt']}", "--dir", target)
+        except ValueError as error:
+            print(f"apple-check: no results downloaded: {error}", file=sys.stderr)
+    for summary in sorted(target.glob("*/summary.json")):
+        data = json.loads(summary.read_text())
+        print(f"{summary.parent.name}: {data.get('passedTests', '?')} passed, "
+              f"{data.get('failedTests', '?')} failed")
+    for log in sorted(target.glob("*/screens/screens.json")):
+        for entry in json.loads(log.read_text()):
+            for shot in entry["shots"]:
+                if shot["active"] and shot["captured"]:
+                    print(log.parent / shot["file"])
+    print(f"Results at {target}")
+    return 0 if run["conclusion"] == "success" else 1
+
+
+# ---------------------------------------------------------------- doctor
+
+def doctor():
+    lines, ready = [], []
+
+    def report(name, problem, extra=""):
+        lines.append(f"{'ready  ' if not problem else 'missing'}  {name}: {problem or extra}")
+        if not problem:
+            ready.append(name)
+
+    problem = xcode_problem("ios")
+    version = (capture("xcodebuild", "-version") or "").split("\n")[0]
+    if problem:
+        report("local", problem)
+    else:
+        sims = json.loads(capture("xcrun", "simctl", "list", "devices", "available", "-j") or "{}")
+        names = sorted({d["name"] for items in sims.get("devices", {}).values() for d in items})
+        duo = "iPhone Duo available" if "iPhone Duo" in names else "no iPhone Duo (needs Xcode 27.1+)"
+        report("local", None, f"{version}, {len(names)} simulator models, {duo}")
+    if SETUP.exists():
+        ok = SETUP.is_file() and not SETUP.is_symlink() and os.access(SETUP, os.X_OK)
+        lines.append(f"{'found  ' if ok else 'broken '}  setup: {SETUP}"
+                     + ("" if ok else " is not an executable file"))
+    else:
+        lines.append(f"none     setup: no {SETUP}")
+    lines.append(f"{'found  ' if shutil.which('duoctl') else 'none   '}  duoctl: only needed for --fold "
+                 "on local Xcode. The GitHub workflow installs a pinned copy.")
+    report("macbox", macbox_problem(), "verified Free plan with minutes left")
+    try:
+        repo, branch, sha, _ = github_target()
+        login = gh("api", "user", "-q", ".login").strip()
+        workflow_ok = f"{repo}@{branch} {sha[:12]} pushed, workflow present, gh user {login}"
+        report("github", None, workflow_ok + ("" if github_opted_in() else
+                                              ". Use --backend github (auto skips it without opt-in)"))
+    except ValueError as error:
+        report("github", str(error))
+    print("\n".join(lines))
+    print("Ready backends: " + (", ".join(ready) or "none"))
+    return 0 if ready else 1
+
+
+# ---------------------------------------------------------------- main
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
-    commands.add_parser("install").add_argument("root", type=Path)
-    for action in ("build", "test", "preview"):
+    setup = commands.add_parser("install", help="add Apple Check to an app checkout")
+    setup.add_argument("root", type=Path)
+    setup.add_argument("--github", action="store_true", help=f"also add {WORKFLOW_PATH}")
+    for action in ("build", "test", "preview", "doctor"):
         cmd = commands.add_parser(action)
         cmd.add_argument("--dir", type=Path, default=Path("."))
-        if action == "preview":
+        if action in ("preview", "doctor"):
             continue
         cmd.add_argument("platform", choices=("ios", "macos"))
         cmd.add_argument("--scheme", required=True)
         group = cmd.add_mutually_exclusive_group()
         group.add_argument("--workspace")
         group.add_argument("--project")
+        cmd.add_argument("--backend", choices=("auto", "local", "macbox", "github"), default="auto")
+        cmd.add_argument("--device", help="iOS simulator name, such as 'iPhone Duo'")
+        cmd.add_argument("--results", type=Path, help="local only: save logs, result bundle and screenshots")
+        cmd.add_argument("--runner", choices=("xcode-27", "macos-26"), default="xcode-27",
+                         help="GitHub runner image")
         if action == "test":
             cmd.add_argument("--only-testing")
+            cmd.add_argument("--fold", choices=("open", "closed", "half"),
+                             help="iPhone Duo hinge position before the test (needs duoctl)")
     args = parser.parse_args()
     if args.action == "install":
-        install(args.root)
+        install(args.root, args.github)
         return 0
     if not args.dir.resolve().is_relative_to(Path.cwd().resolve()):
         raise ValueError("--dir must be within the current folder")
     os.chdir(args.dir)
+    os.environ["PATH"] = f"{TOOLS}{os.pathsep}{os.environ.get('PATH', '')}"
     if args.action == "preview":
         for path in project_files():
             print(json.dumps(str(path), ensure_ascii=False))
         return 0
+    if args.action == "doctor":
+        return doctor()
+    args.fold = getattr(args, "fold", None)
+    if (args.device or args.fold) and args.platform != "ios":
+        raise ValueError("--device and --fold apply to iOS")
     local, remote = ["-scheme", args.scheme], ["--scheme", args.scheme]
     for flag in ("project", "workspace"):
         value = getattr(args, flag)
@@ -219,19 +690,33 @@ def main():
                 raise ValueError(f"--{flag} must be relative to the selected folder")
             local += ["-" + flag, value]
             remote += ["--" + flag, value]
-    destination = local_destination(args.platform, args.action, local)
+    if args.backend == "github":
+        return run_github(args)
+    if args.backend == "macbox":
+        return run_remote(args, remote)
+    destination, detail = local_plan(args, local)
     if getattr(args, "only_testing", None):
         local.append("-only-testing:" + args.only_testing)
         remote += ["--only-testing", args.only_testing]
     if destination:
-        print(f"Local Xcode · {args.action} · {args.scheme} · {destination}", flush=True)
-        return subprocess.run(["xcodebuild", *local, "-destination", destination, args.action]).returncode
-    return run_remote(args, remote)
+        return run_local(args, local, destination, detail)
+    if args.backend == "local":
+        raise ValueError(f"{detail}.")
+    print(f"apple-check: local Xcode unavailable: {detail}", file=sys.stderr)
+    if macbox_opted_in():
+        return run_remote(args, remote)
+    if github_opted_in():
+        return run_github(args)
+    raise ValueError("No backend is enabled for this checkout. Run apple-check doctor and "
+                     "report its output to the owner. Nothing was uploaded.")
 
 
 if __name__ == "__main__":
     try:
         sys.exit(main())
+    except Exit as stop:
+        print(f"apple-check: {stop}", file=sys.stderr)
+        sys.exit(stop.code)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"apple-check: {error}", file=sys.stderr)
         sys.exit(2)

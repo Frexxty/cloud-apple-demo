@@ -1,0 +1,91 @@
+# Installed by Apple Check. Runs one build or test on a standard GitHub-hosted Mac.
+name: Apple Check
+run-name: Apple Check · ${{ inputs.action }} ${{ inputs.platform }} · ${{ inputs.scheme }}
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        type: choice
+        options: [test, build]
+        default: test
+      platform:
+        type: choice
+        options: [ios, macos]
+        default: ios
+      scheme:
+        type: string
+        required: true
+      dir:
+        description: App folder relative to the repository root
+        type: string
+        default: .
+      container:
+        description: Optional App.xcworkspace or App.xcodeproj inside that folder
+        type: string
+        default: ""
+      device:
+        description: Optional iOS simulator name, such as iPhone Duo
+        type: string
+        default: ""
+      fold:
+        description: iPhone Duo hinge position. Anything but none installs duoctl.
+        type: choice
+        options: [none, open, closed, half]
+        default: none
+      only_testing:
+        type: string
+        default: ""
+      runner:
+        description: Standard hosted Mac image
+        type: choice
+        options: [xcode-27, macos-26]
+        default: xcode-27
+permissions:
+  contents: read
+jobs:
+  apple:
+    # Standard macOS runners are free only for public repositories.
+    if: github.event.repository.private == false
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install duoctl
+        if: inputs.fold != 'none'
+        working-directory: ${{ runner.temp }}
+        run: |
+          git clone --quiet https://github.com/skarol/duoctl.git
+          git -C duoctl checkout --quiet c6ff3e961a9858fb061907448e702d7d1617dc4a # v0.2.1
+          echo "$RUNNER_TEMP/duoctl/bin" >> "$GITHUB_PATH"
+      - name: Run Apple Check
+        env:
+          ACTION: ${{ inputs.action }}
+          PLATFORM: ${{ inputs.platform }}
+          SCHEME: ${{ inputs.scheme }}
+          APP_DIR: ${{ inputs.dir }}
+          CONTAINER: ${{ inputs.container }}
+          DEVICE: ${{ inputs.device }}
+          FOLD: ${{ inputs.fold }}
+          ONLY_TESTING: ${{ inputs.only_testing }}
+        run: |
+          args=("$ACTION" "$PLATFORM" --backend local --scheme "$SCHEME" --dir "$APP_DIR" --results "$RUNNER_TEMP/apple-results")
+          case "$CONTAINER" in
+            "") ;;
+            *.xcworkspace) args+=(--workspace "$CONTAINER") ;;
+            *.xcodeproj) args+=(--project "$CONTAINER") ;;
+            *) echo "container must end in .xcworkspace or .xcodeproj" >&2; exit 2 ;;
+          esac
+          if [ -n "$DEVICE" ]; then args+=(--device "$DEVICE"); fi
+          if [ "$FOLD" != none ]; then args+=(--fold "$FOLD"); fi
+          if [ -n "$ONLY_TESTING" ]; then args+=(--only-testing "$ONLY_TESTING"); fi
+          python3 scripts/apple-check "${args[@]}"
+      - name: Save results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: apple-check-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/apple-results/
+          retention-days: 3
+          if-no-files-found: warn

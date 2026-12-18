@@ -82,7 +82,7 @@ test_target() (
       # Let Xcode wait for an installed phone from the selected SDK generation.
       case "$(xcrun --sdk iphonesimulator --show-sdk-version)" in
         18.*) destination='platform=iOS Simulator,name=iPhone 16 Pro,OS=18.5' ;;
-        *) destination='platform=iOS Simulator,name=iPhone 17 Pro,OS=latest' ;;
+        *) destination='platform=iOS Simulator,name=iPhone 17,OS=latest' ;;
       esac
     fi
   else

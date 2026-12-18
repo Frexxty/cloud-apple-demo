@@ -108,6 +108,64 @@ esac''')
         self.invoke("preview", code=2)
         self.assertFalse(self.log.exists())
 
+    def local_xcode(self, devices):
+        self.tool("xcrun", """
+if [ "$1" = simctl ]; then exit 0; fi
+echo /SDK""")
+        self.tool("xcodebuild", """
+case "$*" in
+   -version) echo "Xcode 27.1" ;;
+   *-showdestinations) printf '%s\\n' """ + " ".join(f"'{d}'" for d in devices) + """ ;;
+   *) echo "$@" > "$EVENTS"; exit 0 ;;
+esac""")
+
+    def test_device_choice_and_setup_hook(self):
+        self.local_xcode([
+            "{ platform:iOS Simulator, id:AAAAAAAA-0000-0000-0000-000000000001, OS:27.2, name:iPhone 18 Pro }",
+            "{ platform:iOS Simulator, id:DDDDDDDD-0000-0000-0000-000000000002, OS:27.1, name:iPhone Duo }"])
+        self.invoke("test", "ios", "--scheme", "App", "--device", "iPhone Duo")
+        self.assertIn("id=DDDDDDDD", self.log.read_text())
+        self.invoke("test", "ios", "--scheme", "App")
+        self.assertIn("id=AAAAAAAA", self.log.read_text())
+        self.invoke("test", "ios", "--scheme", "App", "--device", "iPhone Fold", "--backend", "local", code=2)
+        setup = self.app / ".apple-check/setup"
+        setup.parent.mkdir()
+        setup.write_text("#!/bin/sh\necho \"$APPLE_CHECK_PLATFORM $APPLE_CHECK_ACTION\" > setup-ran\nexit 7\n")
+        setup.chmod(0o755)
+        self.log.unlink()
+        self.invoke("build", "macos", "--scheme", "Desk", code=7)
+        self.assertEqual((self.app / "setup-ran").read_text(), "macos build\n")
+        self.assertFalse(self.log.exists())
+
+    def test_doctor_names_what_is_missing(self):
+        del self.env["APPLE_CHECK_MACBOX_FREE"]
+        self.tool("gh", "exit 1")
+        out = self.invoke("doctor", code=1)
+        self.assertIn("missing  local: Xcode is not installed here", out)
+        self.assertIn("missing  macbox: this checkout has no Macbox opt-in", out)
+        self.assertIn("gh is not signed in", out)
+        self.assertIn("Ready backends: none", out)
+
+    def test_github_backend_refuses_unpushed_or_private_work(self):
+        self.tool("gh", """echo "$@" >> "$EVENTS"
+case "$*" in
+  "auth token"*) echo token ;;
+  *"repos/me/app") echo '{"private":true}' ;;
+esac""")
+        subprocess.run(["git", "remote", "add", "origin", "https://github.com/me/app.git"], cwd=self.app, check=True)
+        out = subprocess.run([SCRIPT, "test", "ios", "--scheme", "App", "--backend", "github"], env=self.env,
+                             cwd=self.app, text=True, capture_output=True)
+        self.assertEqual(out.returncode, 2)
+        self.assertIn("is private", out.stderr)
+        self.assertNotIn("dispatches", self.log.read_text())
+
+    def test_installer_adds_github_workflow(self):
+        self.invoke("install", ".", "--github")
+        workflow = (self.app / ".github/workflows/apple-check.yml").read_text()
+        self.assertIn("runs-on: ${{ inputs.runner }}", workflow)
+        self.assertIn("github.event.repository.private == false", workflow)
+        self.assertIn("doctor", (self.app / "AGENTS.md").read_text())
+
     def test_demo_cannot_dispatch_to_private_repo(self):
         self.tool("gh", """echo "$@" >> "$EVENTS"
 echo '{"private":true,"visibility":"private","default_branch":"main"}'""")

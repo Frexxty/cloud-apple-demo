@@ -36,5 +36,17 @@ final class CounterUITests: XCTestCase {
         evidence.name = name
         evidence.lifetime = .keepAlways
         add(evidence)
+        #if os(iOS)
+        hostScreenshot(name)
+        #endif
+    }
+
+    /// Ask Apple Check on the Mac to screenshot every simulator display.
+    /// XCTest images of a folded or unfolded iPhone Duo can come out black.
+    private func hostScreenshot(_ name: String) {
+        guard ProcessInfo.processInfo.environment["APPLE_CHECK_SNAP"] == "1" else { return }
+        let safe = String(name.map { $0.isLetter || $0.isNumber ? $0 : "-" })
+        print("APPLE-CHECK-SNAP \(safe)")
+        Thread.sleep(forTimeInterval: 3)
     }
 }

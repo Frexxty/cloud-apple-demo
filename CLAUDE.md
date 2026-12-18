@@ -1,22 +1,31 @@
 <!-- apple-check:begin -->
 ## Apple builds and tests
 
+Run `./scripts/apple-check doctor` first. It lists which backends work on this
+machine and what is missing for the others.
+
 From the checkout root run `./scripts/apple-check test ios --scheme YourScheme`
 or `./scripts/apple-check test macos --scheme YourScheme`. Substitute the actual
 shared scheme. Use `build` for compilation only. For a nested app, add
 `--dir relative/app`. Pass `--workspace App.xcworkspace` or `--project App.xcodeproj`
-relative to that folder when needed.
+relative to that folder when needed. Pick a simulator with `--device "iPhone Duo"`.
 
-The command checks Xcode, the SDK and the test destination first. A local
-compile or test failure is a real result. Fix it without retrying in the cloud.
-If local tooling is unavailable, the command can send the selected folder's
-current Git-visible files to Macbox. Review `./scripts/apple-check preview`
-with the same `--dir` before first use or when sensitive files might change.
-Use remote execution only where the owner has authorized that app and configured
-a free account without a payment method or automatic top-ups. Never enable it
-on the owner's behalf, publish code, buy minutes or change billing to run a test.
-If blocked, report the reason and any checks completed. Include the backend,
-scheme and outcome when reporting results.
+Backends, in the order `--backend auto` tries them:
+
+- Local Xcode. A local compile or test failure is a real result. Fix it without
+  retrying elsewhere.
+- Macbox, only when the owner opted this checkout in. It uploads the selected
+  folder's Git-visible files. Review `./scripts/apple-check preview` first.
+- GitHub Actions, only with `--backend github` or the owner's opt-in. It runs the
+  pushed commit in this public repository, so commit and push first, with the
+  owner's approval. Results land in `.git/apple-check/`.
+
+Work that must happen before Xcode (generated code, native libraries, stub
+packages) belongs in an executable `.apple-check/setup` in the app folder.
+
+Never enable a backend on the owner's behalf, publish code, sign in to a
+service, buy minutes or change billing to run a test. If blocked, report the
+`doctor` output. Include the backend, scheme, device and outcome in reports.
 <!-- apple-check:end -->
 
 ## Counter demo
