@@ -398,7 +398,8 @@ def run_local(args, options, destination, udid):
             capture_screens(udid, out / "screens", "final")
         bundle = out / "Result.xcresult"
         if bundle.is_dir() and args.action == "test":
-            summary = capture("xcrun", "xcresulttool", "get", "test-results", "summary", "--path", str(bundle))
+            summary = capture("xcrun", "xcresulttool", "get", "test-results", "summary", "--path", str(bundle),
+                              timeout=300)
             if summary:
                 (out / "summary.json").write_text(summary)
             subprocess.run(["xcrun", "xcresulttool", "export", "attachments", "--path", str(bundle),
