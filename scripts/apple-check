@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 BEGIN = "<!-- apple-check:begin -->"
@@ -143,7 +144,7 @@ jobs:
 
 SETUP = Path(".apple-check/setup")
 TOOLS = Path.home() / ".cache/apple-check/bin"
-SNAP = re.compile(r"APPLE-CHECK-SNAP ([A-Za-z0-9_.-]{1,64})\s*$")
+SNAP = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 
 
 class Exit(Exception):
@@ -338,6 +339,20 @@ def capture_screens(udid, folder, prefix):
     print(f"apple-check: screen {prefix}: {', '.join(active) or 'no active display captured'}", flush=True)
 
 
+def serve_snapshots(udid, requests, stop):
+    while not stop.is_set():
+        for request in sorted(requests.glob("*.request")):
+            name = request.stem
+            if SNAP.fullmatch(name):
+                try:
+                    capture_screens(udid, requests.parent, name)
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    print(f"apple-check: screen {name} failed: {error}", flush=True)
+            request.unlink()
+            (requests / f"{name}.done").touch()
+        stop.wait(0.2)
+
+
 def run_local(args, options, destination, udid):
     out = None
     command = ["xcodebuild", *options, "-destination", destination]
@@ -359,20 +374,22 @@ def run_local(args, options, destination, udid):
     label = f" · {args.device}" if args.device else ""
     print(f"Local Xcode · {args.action} · {args.scheme}{label} · {destination}", flush=True)
     log = open(out / "build.log", "w") if out else None
-    env = dict(os.environ)
+    env, stop = dict(os.environ), threading.Event()
     if out and udid:
-        env["TEST_RUNNER_APPLE_CHECK_SNAP"] = "1"  # xcodebuild passes it to tests as APPLE_CHECK_SNAP
+        # Simulator processes can read and write host paths. A test drops NAME.request
+        # here and waits for NAME.done. Printed lines reach xcodebuild too late for this.
+        requests = out / "screens" / "requests"
+        requests.mkdir(parents=True)
+        env["TEST_RUNNER_APPLE_CHECK_SNAP_DIR"] = str(requests)  # tests see APPLE_CHECK_SNAP_DIR
+        threading.Thread(target=serve_snapshots, args=(udid, requests, stop), daemon=True).start()
     proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                             bufsize=1, env=env)
     for line in proc.stdout:
         sys.stdout.write(line)
         if log:
             log.write(line)
-        match = SNAP.search(line)
-        # A test asks for a host screenshot. It pauses while this runs.
-        if match and out and udid:
-            capture_screens(udid, out / "screens", match[1])
     rc = proc.wait()
+    stop.set()
     if log:
         log.close()
     if out:

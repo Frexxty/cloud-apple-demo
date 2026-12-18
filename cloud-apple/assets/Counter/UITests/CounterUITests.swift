@@ -41,12 +41,16 @@ final class CounterUITests: XCTestCase {
         #endif
     }
 
-    /// Ask Apple Check on the Mac to screenshot every simulator display.
+    /// Ask Apple Check on the Mac to screenshot every simulator display, and wait for it.
     /// XCTest images of a folded or unfolded iPhone Duo can come out black.
     private func hostScreenshot(_ name: String) {
-        guard ProcessInfo.processInfo.environment["APPLE_CHECK_SNAP"] == "1" else { return }
+        guard let folder = ProcessInfo.processInfo.environment["APPLE_CHECK_SNAP_DIR"] else { return }
         let safe = String(name.map { $0.isLetter || $0.isNumber ? $0 : "-" })
-        print("APPLE-CHECK-SNAP \(safe)")
-        Thread.sleep(forTimeInterval: 3)
+        let base = URL(fileURLWithPath: folder).appendingPathComponent(safe)
+        FileManager.default.createFile(atPath: base.path + ".request", contents: nil)
+        let deadline = Date().addingTimeInterval(20)
+        while !FileManager.default.fileExists(atPath: base.path + ".done") && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.2)
+        }
     }
 }

@@ -22,12 +22,21 @@ In the app directory, substitute your shared scheme and project names.
 
 For a nested app, add `--dir apps/mobile`. Workspace and project paths are relative to that directory. Include any shared source or dependencies the app needs within the selected directory. Requires Python 3.9 or later and Git for the cloud path.
 
+### Check what works here
+
+```sh
+./scripts/apple-check doctor
+```
+
+It prints `ready` or `missing` for local Xcode, Macbox and GitHub, with the reason for each missing one.
+
 ### How it chooses a Mac
 
-1. Check for full Xcode and the relevant SDK. For iOS tests, find an eligible simulator. Use the local Xcode destination when available. XcodeGen-only apps also need XcodeGen when building locally.
-2. Keep the actual exit code. A compiler error or failing test ends the check without starting another build on a different machine.
-3. When the tools or simulator are unavailable, check for explicit cloud opt-in. Without it, the command stops before uploading anything.
-4. Verify the [Macbox Free plan](https://macbox.ai/guide/), remaining included minutes, zero paid balance and Mac availability. Stage the selected folder and run the matching Macbox build or test. **Macbox infers the remote platform from the scheme**, so choose distinct schemes for iOS and macOS. Remote builds are unsigned. The result streams to the terminal.
+1. Local Xcode, when this machine has Xcode and the SDK. A compiler error or failing test is the result. Nothing reruns elsewhere.
+2. Macbox, if this checkout opted in (below). It uploads the folder, uncommitted edits included.
+3. GitHub Actions, if this checkout opted in with `git config --local cloudapple.github true`, or always with `--backend github`. Install the workflow with `install --github`. It runs the **pushed commit** of a **public** repository on the free standard `xcode-27` runner, then downloads results to `.git/apple-check/`. It refuses private repositories, uncommitted changes and unpushed commits.
+
+Add `--device "iPhone Duo"` to pick a simulator, `--fold open|closed|half` to set the Duo hinge with [duoctl](https://github.com/skarol/duoctl), and `--results DIR` on a Mac to keep logs, the result bundle and a screenshot of every simulator display. An executable `.apple-check/setup` in the app folder runs before Xcode for generated code, native libraries or tools.
 
 ### Enable remote checks for one app
 
